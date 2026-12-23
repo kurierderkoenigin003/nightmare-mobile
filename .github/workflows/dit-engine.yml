@@ -49,11 +49,17 @@ on:
         description: "Extra Hexagon skels to build beside v79/v81, space-separated, e.g. 'v73 v75' (blank = none). The skel depends only on ggml, never on a *.sdcpp.patch"
         default: ""
 
+      apk_engine_run_id:
+        description: "Successful patched engine run ID for APK only; leave blank to build the engine"
+        default: ""
+
 permissions:
   contents: read
+  actions: read
 
 jobs:
   build:
+    if: inputs.apk_engine_run_id == ''
     runs-on: ubuntu-latest
     timeout-minutes: 120
 
@@ -321,3 +327,89 @@ jobs:
           name: dit-engine-abi${{ env.ABI_VERSION }}
           path: out/
           if-no-files-found: error
+
+  apk:
+    if: inputs.apk_engine_run_id != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout the test branch
+        uses: actions/checkout@v4
+      - name: Check approved engine build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.apk_engine_run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" | jq -e '
+            .conclusion == "success" and
+            .head_branch == "krea-weights-test-1.6.440" and
+            .head_sha == "bdead06c382eff936f4c918be713346e1fb6224a" and
+            .event == "workflow_dispatch"
+          '
+      - name: Download the verified run's native engine
+        uses: actions/download-artifact@v4
+        with:
+          name: dit-engine-abi111
+          path: engine-output
+          run-id: ${{ inputs.apk_engine_run_id }}
+          github-token: ${{ github.token }}
+      - name: Reclaim disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost \
+                      /usr/local/lib/android/sdk/ndk /opt/hostedtoolcache/CodeQL \
+                      /usr/local/share/powershell /usr/share/swift || true
+          df -h /
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android and Rust toolchains
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build patch
+          rustup toolchain install 1.91.0 --profile minimal --target aarch64-linux-android
+          SDK="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDK" --licenses >/dev/null 2>&1 || true
+          for package in 'platforms;android-35' 'build-tools;35.0.0' 'cmake;3.22.1' 'cmake;4.1.2' 'ndk;27.2.12479018' 'ndk;27.0.12077973' 'ndk;29.0.14206865'; do
+            "$SDK" "$package" || "$SDK" --channel=3 "$package"
+          done
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          chmod +x gradlew
+      - name: Build backend and native dependencies from the pinned sources
+        run: |
+          bash backend/build.sh
+          python3 backend/fetch_qairt.py --app-headers
+          bash tools/fetch_quickjs.sh
+          bash tools/build_foxlet.sh
+          (cd ../foxlet-translate && ./gradlew --stop) || true
+          bash tools/fetch_prebuilt_assets.sh
+      - name: Stage isolated Krea test app
+        run: python3 tools/prepare_krea_test_apk.py engine-output
+      - name: Build signed debug APK
+        run: ./gradlew assembleDebug --no-daemon --no-parallel --max-workers=2
+      - name: Check APK package, signature and bundled engine
+        run: |
+          set -euo pipefail
+          APK=app/build/outputs/apk/debug/app-debug.apk
+          TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          "$TOOLS/aapt" dump badging "$APK" > "$RUNNER_TEMP/krea-apk-badging.txt"
+          grep "^package: name='com.abrah.nightmare.kreatest'" "$RUNNER_TEMP/krea-apk-badging.txt"
+          "$TOOLS/apksigner" verify --verbose "$APK"
+          mkdir -p test-apk
+          cp "$APK" test-apk/Nightmare-Krea-Test-1.6.440-p191.apk
+          unzip -p "$APK" assets/krea-test/dit-engine-abi111-krea191.zip > test-apk/embedded-engine.zip
+          cmp test-apk/embedded-engine.zip engine-output/dit-engine-abi111.zip
+          rm test-apk/embedded-engine.zip
+          unzip -l "$APK" | grep 'lib/arm64-v8a/libstable_diffusion_core.so'
+          (cd test-apk && sha256sum *.apk > SHA256SUMS.txt)
+      - name: Upload the separate test APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nightmare-Krea-Test-1.6.440-p191
+          path: test-apk/
+          if-no-files-found: error
+          retention-days: 7
