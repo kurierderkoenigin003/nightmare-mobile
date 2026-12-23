@@ -20,6 +20,11 @@
 name: dit-engine
 
 on:
+  push:
+    branches: [krea-weights-test-1.6.440]
+    paths:
+      - '.github/workflows/dit-engine.yml'
+      - 'tools/prepare_krea_test_apk.py'
   workflow_dispatch:
     inputs:
       hexagon_tag:
@@ -59,7 +64,7 @@ permissions:
 
 jobs:
   build:
-    if: inputs.apk_engine_run_id == ''
+    if: github.event_name == 'workflow_dispatch' && inputs.apk_engine_run_id == ''
     runs-on: ubuntu-latest
     timeout-minutes: 120
 
@@ -329,7 +334,7 @@ jobs:
           if-no-files-found: error
 
   apk:
-    if: inputs.apk_engine_run_id != ''
+    if: github.event_name == 'push' || inputs.apk_engine_run_id != ''
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -338,7 +343,7 @@ jobs:
       - name: Check approved engine build
         env:
           GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ inputs.apk_engine_run_id }}
+          RUN_ID: ${{ inputs.apk_engine_run_id || '51360764450' }}
         run: |
           set -euo pipefail
           [[ "$RUN_ID" =~ ^[0-9]+$ ]]
@@ -353,7 +358,7 @@ jobs:
         with:
           name: dit-engine-abi111
           path: engine-output
-          run-id: ${{ inputs.apk_engine_run_id }}
+          run-id: ${{ inputs.apk_engine_run_id || '51360764450' }}
           github-token: ${{ github.token }}
       - name: Reclaim disk
         run: |
@@ -381,7 +386,9 @@ jobs:
           chmod +x gradlew
       - name: Build backend and native dependencies from the pinned sources
         run: |
-          bash backend/build.sh
+          # Hosted runner still exports a path to the NDK removed in the disk cleanup.
+          unset ANDROID_NDK_ROOT ANDROID_NDK_HOME ANDROID_NDK
+          ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.2.12479018" bash backend/build.sh
           python3 backend/fetch_qairt.py --app-headers
           bash tools/fetch_quickjs.sh
           bash tools/build_foxlet.sh
