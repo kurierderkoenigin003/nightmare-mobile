@@ -84,13 +84,13 @@ for arch in ("v79", "v81"):
     skels.append((new, old))
     print(f"{name}: {match[1]} -> {new_hash}")
 
-g = once(g, 'applicationId = "com.abrah.nightmare"', 'applicationId = "com.abrah.nightmare.kreatest"')
-g = once(g, 'versionName = "1.6.440"', 'versionName = "1.6.440-krea191"')
+g = once(g, 'applicationId = "com.abrah.nightmare"', 'applicationId = "com.abrah.nightmare.kreatest.mega"')
+g = once(g, 'versionName = "1.6.440"', 'versionName = "1.6.440-krea191-mega1"')
 strings = []
 for f in (root / "app/src/main/res").glob("values*/strings.xml"):
     t = f.read_text(encoding="utf-8")
     if '<string name="app_name">Nightmare</string>' in t:
-        strings.append((f, t.replace('<string name="app_name">Nightmare</string>', '<string name="app_name">Nightmare Krea Test</string>')))
+        strings.append((f, t.replace('<string name="app_name">Nightmare</string>', '<string name="app_name">Nightmare Zimi MegaLoader</string>')))
 if not strings:
     sys.exit("No launcher label found")
 # All checks above must succeed before modifying anything.
@@ -105,4 +105,4 @@ for f, t in strings:
     f.write_text(t, encoding="utf-8")
 print("Engine ZIP sha256:", sha(zip_bytes))
 print("Engine raw sha256:", sha(raw))
-print("Prepared com.abrah.nightmare.kreatest (1.6.440-krea191); NPU only.")
+print("Prepared com.abrah.nightmare.kreatest.mega (1.6.440-krea191-mega1); NPU only.")
