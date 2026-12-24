@@ -1,0 +1,367 @@
+diff --git a/app/src/main/java/com/abrah/nightmare/MegaLoader.kt b/app/src/main/java/com/abrah/nightmare/MegaLoader.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/abrah/nightmare/MegaLoader.kt
+@@ -0,0 +1,64 @@
++package com.abrah.nightmare
++
++/**
++ * LoRA selection is graph data, not a loaded model. The sampler still owns the
++ * engine and applies its existing adapter path. No tensors are copied here.
++ */
++object MegaLoaderNode : NodeType {
++    const val TYPE = "zimi.mega_lora"
++    const val PORT = "loras"
++    const val PORT_TYPE = "LORAS"
++    const val DISABLED = "mega_disabled"
++    override val name = TYPE
++    override val version = "1"
++    override val inputs = emptyList<Port>()
++    override val outputs = listOf(Port(PORT, PORT_TYPE))
++    override val category = "source"
++    override val paletteName = "Zimi LoRA MegaLoader"
++    override val about = "Select, weight and toggle a reusable LoRA stack"
++    override val defaultId = "MegaLoader"
++    override fun titleFor(node: Node) = paletteName
++    override val widgets = listOf(
++        Widget(SdSampler.LORAS, "string", "", hintRes = R.string.hint_loras),
++        Widget(DISABLED, "string", ""),
++    )
++    override fun contextKey(node: Node): ContextKey? = null
++    // Re-read file sizes/dates on every run: replacing/removing an adapter
++    // must not let a downstream sampler reuse an image with an old adapter.
++    override val cacheable = false
++
++    fun disabled(spec: String?): Set<String> =
++        LoraSpec.parse(spec).map { it.name.lowercase(java.util.Locale.ROOT) }.toSet()
++
++    fun active(spec: String?, offSpec: String?): List<LoraSpec.Entry> {
++        val off = disabled(offSpec)
++        val chosen = LoraSpec.parse(spec).distinctBy { it.name.lowercase(java.util.Locale.ROOT) }
++        return chosen.filter { it.name.lowercase(java.util.Locale.ROOT) !in off && it.strength != 0.0 }
++    }
++
++    /** Preserve order and reject invalid values rather than silently clipping. */
++    fun forSampler(spec: String, negative: Boolean): String {
++        val range = LoraSpec.typedRange(negative)
++        val entries = LoraSpec.parse(spec)
++        require(entries.all { it.strength.isFinite() && it.strength in range }) {
++            "MegaLoader: a LoRA weight is outside the sampler's supported range"
++        }
++        return LoraSpec.format(entries)
++    }
++
++    override suspend fun run(ctx: NodeCtx, node: Node, inputs: Map<String, Value>): Value {
++        val p = effectiveParams(node)
++        val entries = active(p[SdSampler.LORAS], p[DISABLED])
++        val invalid = entries.firstOrNull { !it.strength.isFinite() || it.strength !in -10.0..10.0 }
++        require(invalid == null) { "MegaLoader: invalid LoRA strength" }
++        val dir = ctx.android?.let { BackendProcess.lorasDir(it) }
++        val fingerprint = entries.joinToString("\u0000") { e ->
++            val file = dir?.let { java.io.File(it, e.name) }
++            if (file != null) require(file.isFile) { "MegaLoader: \"${e.name}\" is not installed" }
++            "${e.name}:${file?.length()}:${file?.lastModified()}"
++        }
++        val spec = LoraSpec.format(entries)
++        ctx.say("MegaLoader: ${entries.size} active LoRA(s)" + if (spec.isEmpty()) "" else ": " + LoraSpec.summary(entries))
++        return Value.LoraStack(spec, fingerprint)
++    }
++}
+diff --git a/app/src/main/java/com/abrah/nightmare/Fused.kt b/app/src/main/java/com/abrah/nightmare/Fused.kt
+--- a/app/src/main/java/com/abrah/nightmare/Fused.kt
++++ b/app/src/main/java/com/abrah/nightmare/Fused.kt
+@@ -143,6 +143,9 @@
+      */
+     override val inputs = listOfNotNull(
+         Port("prompt", "PROMPT"),
++        // Optional source node; old graphs have no wire and keep their current LoRAs.
++        if (family.dit || family == Family.SD15_SWAP || family == Family.SDXL_SWAP)
++            Port(MegaLoaderNode.PORT, MegaLoaderNode.PORT_TYPE) else null,
+         Port("image", "IMAGE"),
+         // ⚠⚠ **No `mask` port** — removed 2026-09-17 at the user's call. The
+         // mask is painted or tapped in the node's own editor; a wired mask was a
+@@ -1358,6 +1361,22 @@
+     // ⭐ ONE exit for every family's render, so [ENLARGE] and the detail pass cannot be missed by the
+     // next return added. ⚠ Detail LAST: it redraws faces on the final, biggest picture.
+     override suspend fun run(ctx: NodeCtx, node: Node, inputs: Map<String, Value>): Value {
++        val value = inputs[MegaLoaderNode.PORT]
++        if (value == null) return runWithAdapters(ctx, node, inputs)
++        require(value is Value.LoraStack) { "MegaLoader: expected a LoRA stack" }
++        require(this.inputs.any { it.name == MegaLoaderNode.PORT }) { "This sampler does not accept a MegaLoader" }
++        val spec = ModelCatalog.byId(effectiveParams(node)["model"].orEmpty())
++        require(value.spec.isEmpty() || family.dit || spec == null || ModelFeatures.LORA in spec.featureSet) {
++            "MegaLoader: this checkpoint does not support LoRAs"
++        }
++        val adapters = MegaLoaderNode.forSampler(value.spec, family.dit)
++        // The connected stack replaces local picker choices (rather than silently
++        // applying everything twice). The existing prompt-tag parser still works.
++        val configured = node.copy(params = node.params + (LORAS to adapters))
++        return runWithAdapters(ctx, configured, inputs)
++    }
++
++    private suspend fun runWithAdapters(ctx: NodeCtx, node: Node, inputs: Map<String, Value>): Value {
+         // ⭐ Why the low RAM switch seems to do nothing: it is off, and this phone runs SDXL in low RAM mode anyway.
+         if ((family == Family.SDXL || family == Family.SDXL_SWAP) && ctx.android?.let { Prefs.sdxlLowRamOverridden(it) } == true) {
+             ctx.say(ctx.text(R.string.run_sdxl_lowram_anyway,
+diff --git a/app/src/main/java/com/abrah/nightmare/Graph.kt b/app/src/main/java/com/abrah/nightmare/Graph.kt
+--- a/app/src/main/java/com/abrah/nightmare/Graph.kt
++++ b/app/src/main/java/com/abrah/nightmare/Graph.kt
+@@ -147,6 +147,12 @@
+         override fun describe() =
+             positive.ifBlank { return@describe "(no prompt)" }
+                 .let { if (it.length <= PROMPT_BRIEF) it else it.take(PROMPT_BRIEF).trimEnd(' ', ',') + "…" }
++    }
++
++    /** An immutable, app-side list of adapter filenames and strengths. */
++    data class LoraStack(val spec: String, val fingerprint: String = "") : Value {
++        override fun address() = sha256("loras" + '\u0000' + spec + '\u0000' + fingerprint)
++        override fun describe() = "${LoraSpec.parse(spec).size} active LoRA(s)"
+     }
+ 
+     /**
+diff --git a/app/src/main/java/com/abrah/nightmare/Executor.kt b/app/src/main/java/com/abrah/nightmare/Executor.kt
+--- a/app/src/main/java/com/abrah/nightmare/Executor.kt
++++ b/app/src/main/java/com/abrah/nightmare/Executor.kt
+@@ -709,7 +709,7 @@
+         // ⭐⭐⭐ The set of docs/ARCHITECTURE.md §5.7 — what a person wires.
+         // ⚠⚠⚠ `image.upscale` is absent because `core.output` owns that action.
+         // The helper object remains the shared implementation of `upscaleTo`.
+-        PromptNode, LoadImageNode, MediaOutputNode,
++        PromptNode, MegaLoaderNode, LoadImageNode, MediaOutputNode,
+         // ⭐ Six SD samplers (three families × sample/inpaint): one class, two
+         // arguments of difference.
+         // docs/ARCHITECTURE.md §5.7 has why the fork is capability AND family.
+@@ -1009,7 +1009,7 @@
+                 is Value.Tensors -> v.id in com.abrah.nightmare.npu.TensorStore
+                 // ⚠ Never stale: it is the text itself, not a handle to
+                 // something a store or a server might have dropped.
+-                is Value.Prompt -> true
++                is Value.Prompt, is Value.LoraStack -> true
+             }
+         }
+ 
+diff --git a/app/src/main/java/com/abrah/nightmare/canvas/GraphCanvas.kt b/app/src/main/java/com/abrah/nightmare/canvas/GraphCanvas.kt
+--- a/app/src/main/java/com/abrah/nightmare/canvas/GraphCanvas.kt
++++ b/app/src/main/java/com/abrah/nightmare/canvas/GraphCanvas.kt
+@@ -145,6 +145,7 @@
+         // ⭐ Text, not a conditioning — and a colour of its own, because a
+         // PROMPT wire and a COND wire accept different things (§5.7).
+         "PROMPT" -> pick(0xFFFFB07B, 0xFFEB7F2F)
++        "LORAS" -> pick(0xFFB07BFF, 0xFF8A4DFF)
+         // ⚠ The one port that takes either a picture or a clip, so it may not
+         // look like only one of them.
+         "MEDIA" -> pick(0xFFCFCFE0, 0xFF8C8CA0)
+diff --git a/app/src/main/java/com/abrah/nightmare/canvas/InspectorControls.kt b/app/src/main/java/com/abrah/nightmare/canvas/InspectorControls.kt
+--- a/app/src/main/java/com/abrah/nightmare/canvas/InspectorControls.kt
++++ b/app/src/main/java/com/abrah/nightmare/canvas/InspectorControls.kt
+@@ -1243,7 +1243,8 @@
+         },
+         experimental = com.abrah.nightmare.LoraSources.Target.experimental((type as? com.abrah.nightmare.SdSampler)?.family),
+         // ⭐ GitHub #51: below 0 where the engine takes it, the DiT families and Wan (`LoraSpec.MIN_NEGATIVE`).
+-        allowNegative = node.type in com.abrah.nightmare.WAN_TYPES ||
++        allowNegative = node.type == com.abrah.nightmare.MegaLoaderNode.TYPE ||
++            node.type in com.abrah.nightmare.WAN_TYPES ||
+             (type as? com.abrah.nightmare.SdSampler)?.family?.dit == true,
+     )
+ }
+diff --git a/app/src/main/java/com/abrah/nightmare/canvas/NodeInspector.kt b/app/src/main/java/com/abrah/nightmare/canvas/NodeInspector.kt
+--- a/app/src/main/java/com/abrah/nightmare/canvas/NodeInspector.kt
++++ b/app/src/main/java/com/abrah/nightmare/canvas/NodeInspector.kt
+@@ -1377,6 +1377,12 @@
+         // ⭐ Face edit's viewer, opened by its button AND by a tap on the picture (the user, 2026-10-21).
+         var faceEditing by remember(nodeId) { mutableStateOf(false) }
+         val faceNode = node.type == com.abrah.nightmare.portrait.FaceEditNode.name
++        if (node.type == com.abrah.nightmare.MegaLoaderNode.TYPE) {
++            val megaPanel: @Composable () -> Unit = {
++                MegaLoaderPanel(node, onSetParam, onChoose = { pickingLoras = true })
++            }
++            megaPanel()
++        }
+         if (node.type in com.abrah.nightmare.IMAGE_SAMPLER_TYPES) {
+             CheckpointPicker(
+                 // ⭐⭐ Derived from the TYPES, not from a hardcoded family list:
+@@ -1415,7 +1421,9 @@
+                     widget = w,
+                     value = node.params[w.name].orEmpty(),
+                     // ⭐ A Swap conversion without LoRA says so ([com.abrah.nightmare.ModelFeatures]).
+-                    why = w.locked ?: missingText(
++                    why = if (node.inputs.containsKey(com.abrah.nightmare.MegaLoaderNode.PORT))
++                        "LoRAs: Zimi MegaLoader (disconnect to use local choices)"
++                    else w.locked ?: missingText(
+                         com.abrah.nightmare.ModelCatalog.byId(node.params["model"].orEmpty()),
+                         com.abrah.nightmare.ModelFeatures.LORA,
+                     ),
+@@ -2773,7 +2781,8 @@
+             // ⚠⚠ Drawn ABOVE, directly under the checkpoint picker, because a
+             // LoRA is a property OF that checkpoint — see [LoraRow]. It stays a
+             // declared [Widget] so a workflow still carries the param.
+-            if (w.name == com.abrah.nightmare.SdSampler.LORAS) continue
++            if (w.name == com.abrah.nightmare.SdSampler.LORAS ||
++                w.name == com.abrah.nightmare.MegaLoaderNode.DISABLED) continue
+             // ⭐ The Music node's Cover is drawn as a song picker above ([SongPicker]), never as a text box.
+             if (w.name == com.abrah.nightmare.music.MusicNode.COVER) continue
+             // ⭐⭐⭐ **A `bool` is a CHECKBOX.** It had no branch at all, so
+diff --git a/app/src/main/java/com/abrah/nightmare/canvas/MegaLoaderPanel.kt b/app/src/main/java/com/abrah/nightmare/canvas/MegaLoaderPanel.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/abrah/nightmare/canvas/MegaLoaderPanel.kt
+@@ -0,0 +1,124 @@
++package com.abrah.nightmare.canvas
++
++import androidx.compose.foundation.layout.*
++import androidx.compose.foundation.rememberScrollState
++import androidx.compose.foundation.verticalScroll
++import androidx.compose.material3.*
++import androidx.compose.runtime.*
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.unit.dp
++import com.abrah.nightmare.LoraSpec
++import com.abrah.nightmare.MegaLoaderNode
++import com.abrah.nightmare.Node
++import com.abrah.nightmare.SdSampler
++import org.json.JSONObject
++
++/** Reuses Nightmare's existing picker (search, base filters, folders, favourites). */
++@Composable
++internal fun MegaLoaderPanel(
++    node: Node,
++    onSetParam: (String, String, String) -> Unit,
++    onChoose: () -> Unit,
++) {
++    val context = LocalContext.current
++    val prefs = remember(context) { context.getSharedPreferences("zimi_lora_presets", 0) }
++    val raw = node.params[SdSampler.LORAS].orEmpty()
++    val offRaw = node.params[MegaLoaderNode.DISABLED].orEmpty()
++    val entries = LoraSpec.parse(raw).distinctBy { it.name.lowercase(java.util.Locale.ROOT) }
++    val off = MegaLoaderNode.disabled(offRaw)
++    val activeCount = MegaLoaderNode.active(raw, offRaw).size
++    var names by remember { mutableStateOf(prefs.all.keys.sorted()) }
++    var mode by remember { mutableStateOf("") }
++    var presetName by remember { mutableStateOf("") }
++    var typing by remember { mutableStateOf<String?>(null) }
++
++    fun setEntries(next: List<LoraSpec.Entry>) =
++        onSetParam(node.id, SdSampler.LORAS, LoraSpec.format(next))
++    fun setOff(next: Set<String>) = onSetParam(node.id, MegaLoaderNode.DISABLED,
++        LoraSpec.format(entries.filter { it.name.lowercase(java.util.Locale.ROOT) in next }
++            .map { it.copy(strength = LoraSpec.FULL) }))
++
++    Text("Zimi LoRA MegaLoader", style = MaterialTheme.typography.titleMedium)
++    Text("$activeCount / ${entries.size} active · connect LoRAs to the sampler",
++        style = MaterialTheme.typography.bodySmall)
++    OutlinedButton(onClick = onChoose, modifier = Modifier.fillMaxWidth()) {
++        Text("Choose LoRAs / library")
++    }
++    for (entry in entries) {
++        key(entry.name) {
++            val id = entry.name.lowercase(java.util.Locale.ROOT)
++            val checked = id !in off
++            Row(verticalAlignment = Alignment.CenterVertically) {
++                Checkbox(checked = checked, onCheckedChange = { on ->
++                    setOff(if (on) off - id else off + id)
++                })
++                Text(entry.name, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
++                TextButton(onClick = { typing = entry.name }) { Text(LoraSpec.number(entry.strength)) }
++            }
++            if (checked) {
++                Slider(
++                    value = entry.strength.toFloat().coerceIn(-2f, 2f),
++                    onValueChange = { x -> setEntries(entries.map {
++                        if (it.name == entry.name) it.copy(strength = LoraSpec.snapped(x.toDouble(), true)) else it
++                    }) },
++                    valueRange = -2f..2f,
++                    modifier = Modifier.fillMaxWidth(),
++                )
++            }
++        }
++    }
++    if (entries.isNotEmpty()) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
++        OutlinedButton(onClick = { setOff(emptySet()) }, modifier = Modifier.weight(1f)) { Text("All on") }
++        OutlinedButton(onClick = { setOff(entries.map { it.name.lowercase(java.util.Locale.ROOT) }.toSet()) },
++            modifier = Modifier.weight(1f)) { Text("All off") }
++    }
++    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
++        OutlinedButton(onClick = { presetName = ""; mode = "save" }, enabled = entries.isNotEmpty(),
++            modifier = Modifier.weight(1f)) { Text("Save preset") }
++        OutlinedButton(onClick = { mode = "load" }, enabled = names.isNotEmpty(),
++            modifier = Modifier.weight(1f)) { Text("Load preset") }
++    }
++    val typed = entries.firstOrNull { it.name == typing }
++    if (typed != null) LoraWeightDialog(typed.strength, true, onDismiss = { typing = null }) { w ->
++        setEntries(entries.map { if (it.name == typed.name) it.copy(strength = w) else it })
++        typing = null
++    }
++    if (mode == "save") AlertDialog(
++        onDismissRequest = { mode = "" },
++        title = { Text("Save LoRA preset") },
++        text = {
++            OutlinedTextField(value = presetName, onValueChange = { presetName = it },
++                label = { Text("Name") }, singleLine = true,
++                supportingText = { if (presetName.trim() in names) Text("This name already exists") })
++        },
++        confirmButton = {
++            TextButton(enabled = presetName.trim().isNotEmpty() && presetName.trim() !in names,
++                onClick = {
++                    val json = JSONObject().put("loras", raw).put("disabled", offRaw)
++                    prefs.edit().putString(presetName.trim(), json.toString()).apply()
++                    names = prefs.all.keys.sorted()
++                    mode = ""
++                }) { Text("Save") }
++        },
++        dismissButton = { TextButton(onClick = { mode = "" }) { Text("Cancel") } },
++    )
++    if (mode == "load") AlertDialog(
++        onDismissRequest = { mode = "" },
++        title = { Text("Load LoRA preset") },
++        text = {
++            Column(Modifier.verticalScroll(rememberScrollState())) {
++                for (n in names) TextButton(onClick = {
++                    val data = runCatching { JSONObject(prefs.getString(n, "{}").orEmpty()) }.getOrNull()
++                    if (data != null) {
++                        onSetParam(node.id, SdSampler.LORAS, data.optString("loras"))
++                        onSetParam(node.id, MegaLoaderNode.DISABLED, data.optString("disabled"))
++                    }
++                    mode = ""
++                }) { Text(n) }
++            }
++        },
++        confirmButton = { TextButton(onClick = { mode = "" }) { Text("Cancel") } },
++    )
++}
+diff --git a/app/src/test/java/com/abrah/nightmare/MegaLoaderTest.kt b/app/src/test/java/com/abrah/nightmare/MegaLoaderTest.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/test/java/com/abrah/nightmare/MegaLoaderTest.kt
+@@ -0,0 +1,30 @@
++package com.abrah.nightmare
++
++import org.junit.Assert.*
++import org.junit.Test
++
++class MegaLoaderTest {
++    @Test fun activeSelectionPreservesOrderAndWeights() {
++        val result = MegaLoaderNode.active("a.safetensors@0.8, b.safetensors@-0.7, c.safetensors@0, d.safetensors@1.25", "B.safetensors")
++        assertEquals(listOf(LoraSpec.Entry("a.safetensors", 0.8), LoraSpec.Entry("d.safetensors", 1.25)), result)
++    }
++    @Test fun emptyStackAndDuplicates() {
++        assertTrue(MegaLoaderNode.active("a.safetensors@0.8", "a.safetensors").isEmpty())
++        assertEquals(1, MegaLoaderNode.active("a.safetensors, a.safetensors@2", "").size)
++    }
++    @Test fun rangesRespectBackend() {
++        assertEquals("a.safetensors@-0.5", MegaLoaderNode.forSampler("a.safetensors@-0.5", true))
++        assertThrows(IllegalArgumentException::class.java) {
++            MegaLoaderNode.forSampler("a.safetensors@-0.5", false)
++        }
++    }
++    @Test fun downstreamCacheKeyChangesOnWeightsAndFileFingerprint() {
++        val base = Value.LoraStack("a.safetensors@1.25", "file1")
++        assertNotEquals(base.address(), base.copy(spec = "a.safetensors@0.5").address())
++        assertNotEquals(base.address(), base.copy(fingerprint = "file2").address())
++    }
++    @Test fun nativeKreaPortIsOptionalAndRegistered() {
++        assertEquals(MegaLoaderNode, NODE_TYPES[MegaLoaderNode.TYPE])
++        assertTrue(SdSampler.KREA2.inputs.any { it.name == MegaLoaderNode.PORT && it.type == MegaLoaderNode.PORT_TYPE })
++    }
++}
