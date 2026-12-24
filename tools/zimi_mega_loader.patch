@@ -365,3 +365,28 @@ new file mode 100644
 +        assertTrue(SdSampler.KREA2.inputs.any { it.name == MegaLoaderNode.PORT && it.type == MegaLoaderNode.PORT_TYPE })
 +    }
 +}
+diff --git a/app/src/test/java/com/abrah/nightmare/ExecutorTest.kt b/app/src/test/java/com/abrah/nightmare/ExecutorTest.kt
+--- a/app/src/test/java/com/abrah/nightmare/ExecutorTest.kt
++++ b/app/src/test/java/com/abrah/nightmare/ExecutorTest.kt
+@@ -854,6 +854,7 @@
+         val c = NodeCache()
+         c.put("h", Value.Handle("lat_1", "latent"))
+         c.put("i", Value.Image("img_abc", 512, 512))
++        c.put("loras", Value.LoraStack("example.safetensors@0.8"))
+         val liveImages = setOf("img_abc")
+         assertEquals(1, c.prune { v ->
+             when (v) {
+@@ -868,11 +869,12 @@
+                 is Value.Tensors -> v.id in com.abrah.nightmare.npu.TensorStore
+                 // ⚠ The text itself, so there is nothing for it to go stale
+                 // against -- no store, no server.
+-                is Value.Prompt -> true
++                is Value.Prompt, is Value.LoraStack -> true
+             }
+         })
+         assertNull(c.get("h"))
+         assertNotNull(c.get("i"))
++        assertNotNull(c.get("loras"))
+     }
+ 
+     // ---- scheduler -------------------------------------------------------
