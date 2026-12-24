@@ -21,10 +21,11 @@ name: dit-engine
 
 on:
   push:
-    branches: [krea-weights-test-1.6.440]
+    branches: [zimi-lora-megaloader-1.6.440]
     paths:
       - '.github/workflows/dit-engine.yml'
       - 'tools/prepare_krea_test_apk.py'
+      - 'tools/zimi_mega_loader.patch'
   workflow_dispatch:
     inputs:
       hexagon_tag:
@@ -394,20 +395,24 @@ jobs:
           bash tools/build_foxlet.sh
           (cd ../foxlet-translate && ./gradlew --stop) || true
           bash tools/fetch_prebuilt_assets.sh
+      - name: Apply native MegaLoader patch
+        run: git apply --check tools/zimi_mega_loader.patch && git apply tools/zimi_mega_loader.patch
       - name: Stage isolated Krea test app
         run: python3 tools/prepare_krea_test_apk.py engine-output
       - name: Build signed debug APK
         run: ./gradlew assembleDebug --no-daemon --no-parallel --max-workers=2
+      - name: Verify MegaLoader unit tests
+        run: ./gradlew testDebugUnitTest --tests com.abrah.nightmare.MegaLoaderTest --no-daemon --no-parallel --max-workers=2
       - name: Check APK package, signature and bundled engine
         run: |
           set -euo pipefail
           APK=app/build/outputs/apk/debug/app-debug.apk
           TOOLS="$ANDROID_HOME/build-tools/35.0.0"
           "$TOOLS/aapt" dump badging "$APK" > "$RUNNER_TEMP/krea-apk-badging.txt"
-          grep "^package: name='com.abrah.nightmare.kreatest'" "$RUNNER_TEMP/krea-apk-badging.txt"
+          grep "^package: name='com.abrah.nightmare.kreatest.mega'" "$RUNNER_TEMP/krea-apk-badging.txt"
           "$TOOLS/apksigner" verify --verbose "$APK"
           mkdir -p test-apk
-          cp "$APK" test-apk/Nightmare-Krea-Test-1.6.440-p191.apk
+          cp "$APK" test-apk/Nightmare-Zimi-MegaLoader-1.6.440-p191-mega1.apk
           unzip -p "$APK" assets/krea-test/dit-engine-abi111-krea191.zip > test-apk/embedded-engine.zip
           cmp test-apk/embedded-engine.zip engine-output/dit-engine-abi111.zip
           rm test-apk/embedded-engine.zip
@@ -416,7 +421,7 @@ jobs:
       - name: Upload the separate test APK
         uses: actions/upload-artifact@v4
         with:
-          name: Nightmare-Krea-Test-1.6.440-p191
+          name: Nightmare-Zimi-MegaLoader-1.6.440-p191-mega1
           path: test-apk/
           if-no-files-found: error
           retention-days: 7
